@@ -1,0 +1,370 @@
+diff --git a/core/inference/llama_cpp.py b/core/inference/llama_cpp.py
+index 6ef6666..8f4095a 100644
+--- a/core/inference/llama_cpp.py
++++ b/core/inference/llama_cpp.py
+@@ -5838,7 +5838,7 @@ def _child_spec_env(
+ 
+ # Spec types giving the target context recurrent-state rollback snapshots; both MTP spellings are listed since builds advertise either name.
+ _TARGET_ROLLBACK_SPEC_TYPES = frozenset(
+-    {"mtp", "draft-mtp", "draft-eagle3", "draft-dflash", "draft-dspark"}
++    {"mtp", "draft-mtp", "draft-eagle3", "draft-dflash", "draft-dspark", "draft-dfly2"}
+ )
+ 
+ 
+@@ -6530,7 +6530,7 @@ def _extra_args_requests_separate_draft(
+     """Non-MTP draft modes load a separate model; accumulated, as an inherited one cannot be cleared."""
+     return bool(
+         _accumulated_spec_types(extra_args, env)
+-        & {"draft-simple", "draft-eagle3", "draft-dspark", "draft-dflash"}
++        & {"draft-simple", "draft-eagle3", "draft-dspark", "draft-dflash", "draft-dfly2"}
+     )
+ 
+ 
+@@ -19222,7 +19222,12 @@ class LlamaCppBackend:
+         bpe_v = _kv_bytes_per_elem(draft_cache_type_v)
+         if drafter_path:
+             db = self._draft_backend_for(drafter_path)
+-            if db is None or not db._can_estimate_kv():
++            if db is None:
++                return None
++            # DFly2 gathers from ctx_other; its draft context allocates no KV.
++            if getattr(db, "_dfly2_block_size", None):
++                return 0
++            if not db._can_estimate_kv():
+                 return None
+             # Gemma 4 assistant layers share the target's KV, so only drafter weights add memory.
+             if getattr(db, "_architecture", None) == "gemma4-assistant":
+@@ -19381,6 +19386,18 @@ class LlamaCppBackend:
+         db = self._draft_backend_for(drafter_path) if drafter_path else None
+         if db is not None:
+             draft_width = getattr(db, "_compute_activation_width", lambda: 0)()
++            block = getattr(db, "_dfly2_block_size", None)
++            if block:
++                # DFly2 stages a fixed number of selected target rows and a short local block.
++                # Include masks, gathered/padded K/V and the non-flash scores above the graph floor.
++                rows = _pad_kv_cells((db._dfly2_top_k or 0) + block + 3)
++                rank = db._kv_lora_rank or 0
++                heads = db._n_heads or 0
++                layers = db._n_layers or 0
++                scratch = rows * ((2 * layers + 1) * rank + (layers + 2 * heads) * block)
++                activations = block * (draft_width + 2 * (self._embedding_length or 0))
++                fixed_graph = int((scratch + activations) * 4 * self._COMPUTE_BUFFER_SAFETY)
++                return verify_rows + max(0, fixed_graph - self._MTP_DRAFT_COMPUTE_BYTES)
+             if draft_width > 0:
+                 width = draft_width + 2 * (getattr(self, "_embedding_length", None) or 0)
+             if getattr(db, "_architecture", None) == "dflash" and draft_width > 0:
+@@ -21001,6 +21018,8 @@ class LlamaCppBackend:
+         self._kda_head_dim = None
+         self._shared_kv_layers = None
+         self._nextn_predict_layers = None
++        self._dfly2_block_size = None
++        self._dfly2_top_k = None
+         self._architecture = None
+         self._gguf_type = None
+         self._decision_type = None
+@@ -21036,6 +21055,7 @@ class LlamaCppBackend:
+             pooling_by_arch: dict[str, int] = {}
+ 
+             nextn_by_arch: dict[str, int] = {}
++            dfly2_by_key: dict[str, int] = {}
+             decision_by_arch: dict[str, str] = {}
+             sliding_window_pattern_period: Optional[int] = None
+             general: dict[str, str] = {}
+@@ -21084,6 +21104,7 @@ class LlamaCppBackend:
+                             or key in arch_keys
+                             or key.endswith(".pooling_type")
+                             or key.endswith(".nextn_predict_layers")
++                            or key.endswith((".dfly2.block_size", ".dfly2.top_k"))
+                             or key.endswith(".decision.type")
+                         ):
+                             if vtype == 8:  # STRING
+@@ -21156,6 +21177,8 @@ class LlamaCppBackend:
+ 
+                                 if key.endswith(".nextn_predict_layers"):
+                                     nextn_by_arch[key] = val_i
++                                if vtype == 4 and key.endswith((".dfly2.block_size", ".dfly2.top_k")):
++                                    dfly2_by_key[key] = val_i
+                                 attr = arch_keys.get(key)
+                                 if attr:
+                                     if attr == "sliding_window_pattern":
+@@ -21223,6 +21246,12 @@ class LlamaCppBackend:
+                     f"{arch}.nextn_predict_layers",
+                     self._nextn_predict_layers,
+                 )
++                block_size = dfly2_by_key.get(f"{arch}.dfly2.block_size", 0)
++                top_k = dfly2_by_key.get(f"{arch}.dfly2.top_k", 0)
++                # Mirror the DFly2 port bounds before treating the draft as KV-free.
++                if kv_complete and 2 <= block_size <= 16 and 1 <= top_k <= 2048:
++                    self._dfly2_block_size = block_size
++                    self._dfly2_top_k = top_k
+                 self._decision_type = decision_by_arch.get(f"{arch}.decision.type")
+ 
+             # Decide diffusion routing before the SWA resolver: it can raise on an unknown arch and drop DiffusionGemma to plain llama-server.
+@@ -27349,7 +27378,6 @@ class LlamaCppBackend:
+                     # Mirrors _build_speculative_flags; uses _spec_canon since Auto may be dspark/dflash.
+                     _mtp_effective = _spec_canon
+                     _mtp_size_for_fit = _extract_model_size_b(model_identifier)
+-                    # Draft-simple/draft-eagle3 in extras load a separate model; reserve only when extras name a drafter.
+                     _mtp_sub_3b_for_fit = (
+                         _mtp_size_for_fit is not None
+                         and _mtp_size_for_fit < _MTP_MIN_SIZE_B
+@@ -27359,9 +27387,7 @@ class LlamaCppBackend:
+                     _spec_env: Mapping[str, str] = _child_spec_env(extra_args)
+                     # Extras can run MTP even when Unsloth suppresses its own emission.
+                     _user_mtp_via_extras = _extra_args_requests_mtp(extra_args, env = _spec_env)
+-                    # A non-MTP model-based draft mode (draft-simple/draft-eagle3) in
+-                    # extras also loads a separate draft model that needs reserving;
+-                    # engage only when extras actually name a drafter for it.
++                    # A non-MTP draft mode in extras also needs a reserve when it names a model.
+                     _user_draft_via_extras = _extra_args_requests_separate_draft(
+                         extra_args, env = _spec_env
+                     ) and bool(_extra_args_mtp_draft_path(extra_args))
+@@ -27424,7 +27450,7 @@ class LlamaCppBackend:
+                         gguf_size -= _nextn_unloaded
+                         model_size -= _nextn_unloaded
+                     # The recurrent rollback copies are a WIDER set than that copy
+-                    # (_TARGET_ROLLBACK_SPEC_TYPES): DSpark and DFlash pay them too,
++                    # (_TARGET_ROLLBACK_SPEC_TYPES): DSpark, DFlash and DFly2 pay them too,
+                     # and draft-simple is the one engaged draft mode that does not,
+                     # which is why the pass-through arm reads the types rather than
+                     # assuming every extras-owned drafter qualifies.
+@@ -30276,10 +30302,10 @@ class LlamaCppBackend:
+                     )
+                     if _extra_args_set_spec_type(extra_args):
+                         _child_spec_types = _accumulated_spec_types(extra_args, env = _spec_env)
+-                        _sidecar_kind_for_fit = (
+-                            "dspark"
+-                            if "draft-dspark" in _child_spec_types
+-                            else ("dflash" if "draft-dflash" in _child_spec_types else None)
++                        _sidecar_kind_for_fit = next(
++                            (kind for kind in ("dspark", "dflash", "dfly2")
++                             if f"draft-{kind}" in _child_spec_types),
++                            None,
+                         )
+                     _fit_device_count = _sidecar_planned_device_count()
+                     _draft_on_target_device = _draft_on_target_device_now()
+@@ -36105,6 +36131,13 @@ class LlamaCppBackend:
+                     # Teardown began after the 200; publishing would report a model that is gone.
+                     _cleanup_cancelled_load("App shut down as the load was completing")
+                     return False
++                if "draft-dfly2" in _accumulated_spec_types(_last_spawn_cmd, env = env):
++                    draft_path = _extra_args_mtp_draft_path(_last_spawn_cmd, env = env)
++                    db = self._draft_backend_for(draft_path) if draft_path else None
++                    if getattr(db, "_dfly2_block_size", None):
++                        # Native DFly2 initialization is required for this server to become healthy.
++                        self._speculative_type = "draft-dfly2"
++                        self._spec_drafter_kind = "dfly2"
+                 self._commit_effective_parallel_slots(n_parallel)
+                 self._swa_full = swa_full
+                 self._kv_cache_unified = kv_cache_unified
+diff --git a/routes/inference.py b/routes/inference.py
+index c946723..ba1e5a4 100644
+--- a/routes/inference.py
++++ b/routes/inference.py
+@@ -9020,6 +9020,7 @@ def _strip_inherited_extras(
+     fields_set = getattr(request, "model_fields_set", set())
+     # A matching inherited -c is the user's opt-in to exceed the fit estimate; keep it.
+     from core.inference.llama_server_args import matches_explicit_ctx_override
++    from utils.openai_auto_switch_settings import keeps_native_dfly2_args
+ 
+     return strip_shadowing_flags(
+         stored_args,
+@@ -9028,7 +9029,12 @@ def _strip_inherited_extras(
+             stored_args, getattr(request, "max_seq_length", None)
+         ),
+         strip_cache = "cache_type_kv" in fields_set,
+-        strip_spec = ("speculative_type" in fields_set or "spec_draft_n_max" in fields_set),
++        strip_spec = ("speculative_type" in fields_set or "spec_draft_n_max" in fields_set)
++        and not keeps_native_dfly2_args(
++            stored_args,
++            getattr(request, "speculative_type", None),
++            getattr(request, "spec_draft_n_max", None),
++        ),
+         strip_template = (
+             "chat_template_override" in fields_set or effective_chat_template_override is not None
+         ),
+@@ -10750,21 +10756,22 @@ def _launched_with(backend, settings: dict[str, Any]) -> bool:
+     launched = {
+         "max_seq_length": intent.n_ctx,
+         "kv_cache_dtype": intent.cache_type_kv or "f16",
+-        # None when extra arguments own --spec-type, which no alias mode matches.
++        # None when extra arguments own --spec-type.
+         "speculative_type": requested_mode and _canonicalize_spec_mode(requested_mode),
+     }
+     from utils.openai_auto_switch_settings import (
++        keeps_native_dfly2_args,
+         model_override_load_kwargs,
+         resolve_override_for_load,
+         strip_args_shadowed_by,
+     )
+ 
+-    _key, saved = resolve_override_for_load(
++    _key, override = resolve_override_for_load(
+         str(getattr(backend, "model_identifier", None) or intent.model_identifier),
+         getattr(backend, "_openai_advertised_id", None),
+         getattr(backend, "hf_variant", None),
+     )
+-    saved = model_override_load_kwargs(saved, is_gguf = True)
++    saved = model_override_load_kwargs(override, is_gguf = True)
+     extras = getattr(backend, "requested_extra_args", None) or list(intent.extra_args or ())
+     # A reload keeps the saved row's extras, else inherits the resident's: --spec-type there wins.
+     load_extras = saved.get("llama_extra_args")
+@@ -10787,6 +10794,14 @@ def _launched_with(backend, settings: dict[str, Any]) -> bool:
+     }
+     named.update(settings)
+     wanted |= named
++    if keeps_native_dfly2_args(
++        override.get("llama_extra_args", extras),
++        wanted["speculative_type"],
++        saved.get("spec_draft_n_max"),
++    ):
++        if getattr(backend, "spec_drafter_kind", None) != "dfly2":
++            return False
++        wanted["speculative_type"] = None
+     wanted["speculative_type"] = _canonicalize_spec_mode(wanted["speculative_type"])
+     # Launch flags may run another cache or context; a named setting strips them, so must match.
+     if "kv_cache_dtype" in named:
+@@ -15872,9 +15887,7 @@ def _gguf_memory_breakdown(
+                 runtime.n_ctx, "f16", n_parallel = runtime.n_parallel, **layout
+             )
+         if target_rollback and draft_n_max > 0:
+-            target_spec_bytes += (
+-                probe._mamba_recurrent_state_bytes(runtime.n_parallel) * draft_n_max
+-            )
++            target_spec_bytes += probe._rollback_state_bytes(runtime.n_parallel) * draft_n_max
+         target_spec_bytes = min(target_spec_bytes, drafter_runtime_bytes)
+         target_verify_bytes = min(
+             probe._spec_verify_rows_bytes(runtime.n_parallel, draft_n_max),
+@@ -43028,6 +43041,7 @@ class _ResponsesStreamTranslator:
+         parse_think_markers: bool,
+         healer: Optional[StreamToolCallHealer],
+         connection: bool = False,
++        report_prefill_progress: bool = False,
+     ) -> None:
+         self.payload = payload
+         self.request = request
+@@ -43038,6 +43052,7 @@ class _ResponsesStreamTranslator:
+         self.context_length = context_length
+         # A Connection relays an external provider's stream, read by its own rules below.
+         self.connection = connection
++        self._prefill_processed = 0 if report_prefill_progress else None
+         self.custom_tool_names = _responses_custom_tool_names(payload.tools)
+         self.namespaced_tool_names = _responses_namespaced_tool_names(payload.tools)
+         self.full_reasoning = ""
+@@ -43403,18 +43418,23 @@ class _ResponsesStreamTranslator:
+             )
+         return [item for _, item in sorted(indexed_items, key = lambda pair: pair[0])]
+ 
++    def _in_progress_response(self) -> dict:
++        return {
++            "id": self.resp_id,
++            "object": "response",
++            "created_at": self.created_at,
++            "status": "in_progress",
++            "model": self.model,
++            "output": [],
++        }
++
+     def created(self) -> str:
+         return self.sse(
+             "response.created",
+             {
+                 "type": "response.created",
+                 "response": {
+-                    "id": self.resp_id,
+-                    "object": "response",
+-                    "created_at": self.created_at,
+-                    "status": "in_progress",
+-                    "model": self.model,
+-                    "output": [],
++                    **self._in_progress_response(),
+                     "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                 },
+             },
+@@ -43460,10 +43480,29 @@ class _ResponsesStreamTranslator:
+     def feed(self, chunk_data: dict) -> Iterator[str]:
+         """Translate one chat chunk; sets ``terminated`` after an in-band failure."""
+         monitor_id = self.monitor_id
++        choices = chunk_data.get("choices", [])
++        if self._prefill_processed is not None:
++            # Stop progress snapshots before generated output, including deltas the healer buffers.
++            if _llama_chunk_has_generated_output(chunk_data) or (
++                choices and choices[0].get("finish_reason")
++            ):
++                self._prefill_processed = None
++            elif _is_prefill_progress_only(chunk_data) and not chunk_data.get("error"):
++                progress = chunk_data["prompt_progress"]
++                processed, total = progress.get("processed"), progress.get("total")
++                if (
++                    type(processed) is int
++                    and type(total) is int
++                    and self._prefill_processed < processed <= total
++                ):
++                    self._prefill_processed = processed
++                    yield self.sse(
++                        "response.in_progress",
++                        {"type": "response.in_progress", "response": self._in_progress_response()},
++                    )
+         if self.payload.parallel_tool_calls is False:
+             _drop_parallel_tool_call_deltas(chunk_data)
+ 
+-        choices = chunk_data.get("choices", [])
+         # A Connection can report a mid-stream error beside a non-empty choices array
+         # (OpenRouter does), so it is checked before choices there.
+         if not choices or (self.connection and chunk_data.get("error")):
+@@ -44081,6 +44120,7 @@ async def _responses_stream(
+             chat_req, backend_ctx = llama_backend.context_length, llama_backend = llama_backend
+         )
+         body["stream_options"] = {"include_usage": True}
++        body["return_progress"] = True
+         # The stream's own disconnect event, shared with the cancel/active-generation registries:
+         # this path decodes on llama-server, so a non-forced /unload must see it and refuse instead
+         # of tearing the server down mid-response. Entered inside the body generator below, so a
+@@ -44175,6 +44215,7 @@ async def _responses_stream(
+                 upstream is None and _responses_should_parse_think_markers(chat_req, llama_backend)
+             ),
+             connection = upstream is not None,
++            report_prefill_progress = upstream is None,
+             healer = (
+                 StreamToolCallHealer(_allowed_tools, body.get("tools")) if _allowed_tools else None
+             ),
+@@ -44284,6 +44325,7 @@ async def _responses_stream(
+                     request = request,
+                     first_token_deadline = first_token_deadline,
+                     response = resp,
++                    track_prefill_progress = True,
+                     keepalive_interval_s = _openai_passthrough_stream_keepalive_interval(),
+                 )
+             async for raw_line in items_iter:
+diff --git a/utils/openai_auto_switch_settings.py b/utils/openai_auto_switch_settings.py
+index 8611565..738ca8b 100644
+--- a/utils/openai_auto_switch_settings.py
++++ b/utils/openai_auto_switch_settings.py
+@@ -772,6 +772,15 @@ def model_override_load_kwargs(override: dict[str, Any], *, is_gguf: bool) -> di
+     return kwargs
+ 
+ 
++def keeps_native_dfly2_args(args, mode: Optional[str], depth: Optional[int]) -> bool:
++    """An Auto selection with no depth uses the configured native DFly2 launch."""
++    if not args or mode not in (None, "auto") or depth is not None:
++        return False
++    from core.inference.llama_cpp import _accumulated_spec_types
++
++    return "draft-dfly2" in _accumulated_spec_types(args, env = {})
++
++
+ def strip_args_shadowed_by(args, fields: dict[str, Any], **extra_strips) -> list[str]:
+     from core.inference.llama_server_args import (
+         matches_explicit_ctx_override,
+@@ -785,7 +794,10 @@ def strip_args_shadowed_by(args, fields: dict[str, Any], **extra_strips) -> list
+         # Only the groups these fields actually supply, as the route gates on its request's set fields: a flag with no first-class field behind it is the user's only way to set that knob and still passes through.
+         strip_context = "max_seq_length" in fields and not matching_explicit_ctx,
+         strip_cache = "cache_type_kv" in fields,
+-        strip_spec = "speculative_type" in fields or "spec_draft_n_max" in fields,
++        strip_spec = ("speculative_type" in fields or "spec_draft_n_max" in fields)
++        and not keeps_native_dfly2_args(
++            args, fields.get("speculative_type"), fields.get("spec_draft_n_max")
++        ),
+         strip_template = "chat_template_override" in fields,
+         strip_reasoning_budget = "reasoning_budget" in fields,
+         strip_reasoning_budget_message = "reasoning_budget_message" in fields,

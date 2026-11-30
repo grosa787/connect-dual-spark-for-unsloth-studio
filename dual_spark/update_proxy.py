@@ -114,6 +114,23 @@ def run_proxy(
         return 0
 
     manager = Path(manager_path) if manager_path is not None else Path(proxy_path).with_name("fastload_manager.py")
+    base = manager.parent
+    if (base / "patches/dfly2-b12827.patch").is_file():
+        helper = base / "studio_dfly2.py"
+        if not helper.is_file():
+            _report_error(stderr, "DFly2 Studio integration helper is missing")
+            return 2
+        try:
+            integrated = run_process(
+                [executable, str(helper), "--base", str(base), "--upstream", str(install_root),
+                 "--backend", str(installer.parent / "backend")], **forwarded,
+            )
+        except OSError as exc:
+            _report_error(stderr, "DFly2 Studio integration failed: {}".format(exc))
+            return 2
+        if integrated.returncode:
+            _report_error(stderr, "DFly2 Studio integration failed (exit code {})".format(integrated.returncode))
+            return integrated.returncode
     manager_command = [executable, str(manager), "refresh", "--install-root", str(install_root)]
     if replace_process is not None:
         try:

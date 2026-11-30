@@ -26,11 +26,39 @@ def argument(args,names):
             if arg.startswith(name+'='): value=arg.split('=',1)[1]
     return value
 
+def draft_device(args,devices,previous_endpoints=None,endpoints=None):
+    names={'--spec-draft-device','--device-draft','-devd'}
+    value=None
+    for index,arg in enumerate(args):
+        name,sep,inline=arg.partition('=')
+        if name not in names: continue
+        if sep: value=inline
+        elif index+1<len(args): value=args[index+1]
+        else: raise RuntimeError('Missing draft device selection')
+        selected=value.split(',')
+        if value!='none' and (not selected or any(device not in devices for device in selected)):
+            raise RuntimeError('Requested draft device is not selected or available')
+        if value!='none' and previous_endpoints is not None and endpoints is not None:
+            for device in selected:
+                if device.startswith('RPC'):
+                    number=int(device[3:])
+                    if number>=len(previous_endpoints) or number>=len(endpoints) or previous_endpoints[number]!=endpoints[number]:
+                        raise RuntimeError('Requested draft device changed RPC endpoint')
+    return value
+
 def matched_policy(policies,args):
     model=argument(args,('-m','--model'))
     path=Path(model)
     hf=argument(args,('-hf','--hf-repo','--hf-repo','-hfr'))
     for policy in policies:
+        requested_context = policy.get('match_context')
+        if requested_context is not None:
+            if argument(args, ('-c', '--ctx-size')) != str(requested_context):
+                continue
+            cache_k = argument(args, ('--cache-type-k', '-ctk')) or os.environ.get('LLAMA_ARG_CACHE_TYPE_K', 'f16')
+            cache_v = argument(args, ('--cache-type-v', '-ctv')) or os.environ.get('LLAMA_ARG_CACHE_TYPE_V', 'f16')
+            if cache_k != policy['dtype'] or cache_v != policy['dtype']:
+                continue
         if policy.get('local_path') and model and str(path.resolve())==policy['local_path']: return policy
         repo=policy.get('repo','')
         if hf and hf.split(':',1)[0]==repo and (':' not in hf or hf.split(':',1)[1].upper()==policy.get('variant','').upper()): return policy
@@ -67,6 +95,8 @@ def planned_command(command,policy,nodes):
         if node['id']=='head': devices.append('CUDA0')
         else: devices.append('RPC'+str(remote)); remote+=1
     if not devices: raise RuntimeError('No model device selected')
+    original_rpc=argument(command,('--rpc',))
+    draft=draft_device(command,devices,original_rpc.split(',') if original_rpc else None,endpoints)
     if endpoints: clean+=['--rpc',','.join(endpoints)]
     clean+=['--device',','.join(devices),'--split-mode','layer' if len(devices)>1 else 'none']
     if len(devices)>1:
@@ -74,7 +104,7 @@ def planned_command(command,policy,nodes):
     context=int(policy['context'])
     if not 1<=context<=2147483647 or policy['dtype'] not in ('f16','q8_0','q4_0'): raise ValueError('Invalid memory policy context or cache type')
     clean+=['-c',str(context),'--fit-ctx',str(context),'--cache-type-k',policy['dtype'],'--cache-type-v',policy['dtype'],
-            '--spec-draft-device',','.join(devices)]
+            '--spec-draft-device',draft if draft is not None else ','.join(devices)]
     if '--no-mmproj-offload' not in clean: clean+=['--mmproj-device',devices[0]]
     return clean
 
@@ -165,7 +195,7 @@ def sync_manager_helpers(core=None):
             try: os.fsync(descriptor)
             finally: os.close(descriptor)
         finally: temporary.unlink(missing_ok=True)
-    files=[(core/name,BASE/name,0o600 if name=='fastload.py' else 0o700) for name in ('fastload.py','fastload_manager.py','update_proxy.py')]
+    files=[(core/name,BASE/name,0o600 if name=='fastload.py' else 0o700) for name in ('fastload.py','fastload_manager.py','update_proxy.py','studio_dfly2.py')]
     files.extend((source,BASE/'patches'/source.name,0o600) for source in sorted((core/'patches').glob('*.patch')))
     for source,destination,mode in files:
         data=source.read_bytes()

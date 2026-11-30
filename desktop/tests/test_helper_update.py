@@ -9,7 +9,7 @@ class HelperUpdateTests(unittest.TestCase):
     def test_app_refreshes_manager_helpers_without_replacing_custom_launch_rules(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory); source=root/'core'; source.mkdir(); target=root/'installed'; target.mkdir()
-            for name in ('fastload.py','fastload_manager.py','update_proxy.py'): (source/name).write_text('new '+name)
+            for name in ('fastload.py','fastload_manager.py','update_proxy.py','studio_dfly2.py'): (source/name).write_text('new '+name)
             (source/'patches').mkdir(); (source/'patches/rpc-async-staging.patch').write_text('new patch')
             (target/'fastload.py').write_text('old helper')
             private={'llama-server-wrapper.py':'custom launcher','llama-server-wrapper.json':'custom config','model-placement.json':'custom rules'}

@@ -182,6 +182,10 @@ def update_studio():
             from .recovery import make_snapshot
             snapshot=make_snapshot()
         run([STUDIO, 'studio', 'update'])
+        if (GUARD.parent/'patches/dfly2-b12827.patch').is_file():
+            config=read_json(GUARD,{})
+            run([sys.executable, GUARD.with_name('studio_dfly2.py'), '--base', GUARD.parent,
+                 '--upstream', config['upstream_root'], '--venv', STUDIO.parent.parent])
         if manager.is_file():
             run([sys.executable, manager, 'refresh', '--config', GUARD])
             run([sys.executable, manager, 'status', '--config', GUARD])
@@ -199,7 +203,13 @@ def update_studio():
             from .recovery import restore_snapshot
             run(['systemctl','--user','stop',SERVICE])
             restore_snapshot(snapshot)
-            if manager.is_file(): run([sys.executable,manager,'refresh','--config',GUARD])
+            if manager.is_file():
+                run([sys.executable,manager,'refresh','--config',GUARD])
+                from .multi import manager_for
+                for config in read_json(CONFIG/'cluster-runtime.json',{}).get('peers',[])[1:]:
+                    result=manager_for(config).refresh(config)
+                    if result.state not in ('current','promoted'): raise RuntimeError('Worker rollback was deferred')
+                    if manager_for(config).status(config)['state']!='current': raise RuntimeError('Worker version did not match after rollback')
         raise
     finally:
         if watching: run(['systemctl', '--user', 'start', watcher])

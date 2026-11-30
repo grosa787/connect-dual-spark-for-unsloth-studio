@@ -18,6 +18,7 @@ from .configuration import (
 )
 from .fastload import read_upstream_identity
 from .fastload_manager import FastloadManager
+from .studio_dfly2 import reconcile as reconcile_studio_dfly2
 from .language import msg
 from .llama_wrapper import GUARD_REVISION, connectx_cable_present, validate_saved_pair
 from .probe import ClusterProbe
@@ -28,6 +29,14 @@ RPC_PORT = 50053
 RPC_SERVICE = "connect-dual-spark-rpc.service"
 STUDIO_PORT = 8888
 MODEL = "unsloth/Qwen3-0.6B-GGUF:UD-Q4_K_XL"
+RUNTIME_PATCHES = (
+    "rpc-no-hash-cache.patch",
+    "rpc-async-staging.patch",
+    "rpc-graph-cache-profile.patch",
+    "rpc-graph-cache-generation.patch",
+    "dfly2-b12827.patch",
+    "studio-dfly2-2026.11.12.patch",
+)
 
 
 def smoke_command(binary, smoke_port=18765):
@@ -118,6 +127,7 @@ class Installer:
         self.worker_exec_path = self._existing_rpc_exec_path()
 
     def install_studio(self):
+        installed_now = not self.studio.is_file()
         if not self.studio.is_file():
             with tempfile.TemporaryDirectory(prefix="connect-dual-spark-") as temp:
                 installer = Path(temp) / "unsloth-install.sh"
@@ -141,6 +151,8 @@ class Installer:
         except ValueError as exc:
             raise RuntimeError(msg("Official Unsloth llama.cpp source or prebuilt is incomplete: ", "Официальные исходники или сборка llama.cpp неполны: ") + str(exc)) from exc
         print(msg(f"    Official llama.cpp {identity.release_tag} is ready for fastload", f"    Официальная llama.cpp {identity.release_tag} готова к быстрой сборке"))
+        if installed_now:
+            reconcile_studio_dfly2(self.upstream, Path(__file__).parent, venv=self.studio.parent.parent)
 
     def _worker(self, command, *, timeout=60):
         return self.runner.run(remote_ssh(self.peer, command), timeout=timeout)
@@ -166,7 +178,7 @@ class Installer:
         wrapper = self._llama_wrapper_path()
         wrapper.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         runtime = Path(__file__).parent
-        for name in ("llama_wrapper.py", "fastload.py", "fastload_manager.py", "update_proxy.py"):
+        for name in ("llama_wrapper.py", "fastload.py", "fastload_manager.py", "update_proxy.py", "studio_dfly2.py"):
             destination = wrapper.parent / ("llama-server-wrapper.py" if name == "llama_wrapper.py" else name)
             with tempfile.NamedTemporaryFile(dir=wrapper.parent, delete=False) as tmp:
                 temporary = Path(tmp.name)
@@ -178,7 +190,7 @@ class Installer:
                 temporary.unlink(missing_ok=True)
         patches = wrapper.parent / "patches"
         patches.mkdir(mode=0o700, exist_ok=True)
-        for name in ("rpc-no-hash-cache.patch", "rpc-async-staging.patch", "rpc-graph-cache-profile.patch"):
+        for name in RUNTIME_PATCHES:
             source_patch = runtime / "patches" / name
             shutil.copyfile(source_patch, patches / source_patch.name)
             (patches / source_patch.name).chmod(0o600)
@@ -269,12 +281,12 @@ class Installer:
                 return False
             if self.peer is not None and config != self._llama_guard_config(self.server):
                 return False
-            for name in ("fastload.py", "fastload_manager.py", "update_proxy.py"):
+            for name in ("fastload.py", "fastload_manager.py", "update_proxy.py", "studio_dfly2.py"):
                 installed = wrapper.parent / name
                 source = Path(__file__).with_name(name)
                 if not installed.is_file() or installed.read_bytes() != source.read_bytes():
                     return False
-            for name in ("rpc-no-hash-cache.patch", "rpc-async-staging.patch", "rpc-graph-cache-profile.patch"):
+            for name in RUNTIME_PATCHES:
                 installed_patch = wrapper.parent / "patches" / name
                 source_patch = Path(__file__).parent / "patches" / name
                 if not installed_patch.is_file() or installed_patch.read_bytes() != source_patch.read_bytes():
@@ -548,9 +560,16 @@ class Installer:
             active = self.runner.run(["systemctl", "--user", "is-active", self.unit.name]).strip() == "active"
         except CommandFailure:
             active = False
+        model_active = self._host_model_active()
+        if active and model_active:
+            raise RuntimeError(msg("Unload the current model before updating the Studio service", "Выгрузите текущую модель перед обновлением службы Studio"))
+        if model_active:
+            print(msg("    DFly2 Studio integration deferred: a model is active", "    Интеграция DFly2 отложена: модель активна"))
+        elif active or not _tcp_open("127.0.0.1", "127.0.0.1", STUDIO_PORT):
+            reconcile_studio_dfly2(self.upstream, Path(__file__).parent, venv=self.studio.parent.parent)
+        else:
+            print(msg("    DFly2 Studio integration deferred: another process owns port 8888", "    Интеграция DFly2 отложена: порт 8888 занят другим процессом"))
         if active:
-            if self._host_model_active():
-                raise RuntimeError(msg("Unload the current model before updating the Studio service", "Выгрузите текущую модель перед обновлением службы Studio"))
             self.runner.run(["systemctl", "--user", "restart", self.unit.name])
 
     def verify_installation(self):
@@ -630,6 +649,7 @@ class Installer:
                 [str(self.studio), "studio", "update"],
                 label=msg("Update Unsloth Studio", "Обновление Unsloth Studio"), timeout=3600,
             )
+            reconcile_studio_dfly2(self.upstream, Path(__file__).parent, venv=self.studio.parent.parent)
             self.refresh()
         except Exception:
             if active:

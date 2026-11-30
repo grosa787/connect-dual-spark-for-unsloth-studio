@@ -21,6 +21,10 @@ _RPC_CACHE_FUNCTION = """static bool rpc_use_hash_cache(const ggml_tensor * tens
     return size > HASH_THRESHOLD && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
 }"""
 
+_RPC_CACHE_FUNCTION_V2 = """static bool rpc_use_hash_cache(const rpc_dispatcher & dispatcher, const ggml_tensor * tensor, size_t size) {
+    return dispatcher.get_send_tensor_hash() && size > HASH_THRESHOLD && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}"""
+
 _PATCHED_RPC_CACHE_FUNCTION = """static bool rpc_use_hash_cache(const ggml_tensor * tensor, size_t size) {
     if (std::getenv("GGML_RPC_NO_HASH_CACHE")) {
         static const bool logged = []() {
@@ -73,6 +77,56 @@ _RPC_UNCACHED_GRAPH = """
         cgraph = &uncached_graph;
     }
 """
+
+_RPC_GRAPH_GENERATION_EDITS = (
+    (
+        "    void busy_spin_release();\n    void graph_compute(uint32_t device, const ggml_cgraph * cgraph);",
+        "    void busy_spin_release();\n    void free_buffer(uint64_t remote_ptr);\n    void graph_compute(uint32_t device, const ggml_cgraph * cgraph);",
+    ),
+    (
+        "    std::unordered_map<uint32_t, std::unordered_set<uint64_t>> graph_uids;",
+        "    uint64_t graph_generation = 0;\n    std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint64_t>> graph_generations;",
+    ),
+    (
+        "static void ggml_backend_rpc_buffer_free_buffer(ggml_backend_buffer_t buffer) {",
+        """void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
+    std::lock_guard<std::mutex> lock(graph_mutex);
+    call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
+    // The server invalidates all graphs on this connection but keeps their UIDs for eviction.
+    ++graph_generation;
+}
+
+static void ggml_backend_rpc_buffer_free_buffer(ggml_backend_buffer_t buffer) {""",
+    ),
+    (
+        "    ctx->dispatcher->call<RPC_CMD_FREE_BUFFER>({ ctx->remote_ptr });",
+        "    ctx->dispatcher->free_buffer(ctx->remote_ptr);",
+    ),
+    (
+        "    auto & device_graph_uids = graph_uids[device];\n    bool reuse = cgraph->uid != 0 && device_graph_uids.count(cgraph->uid) > 0;",
+        "    auto & device_graphs = graph_generations[device];\n    const auto it = device_graphs.find(cgraph->uid);\n    const bool reuse = it != device_graphs.end() && it->second == graph_generation;",
+    ),
+    (
+        """            if (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
+                LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\\n",
+                        __func__, device, device_graph_uids.size());
+                device_graph_uids.clear();
+            }
+            device_graph_uids.insert(cgraph->uid);""",
+        """            if (device_graphs.size() >= GRAPH_CACHE_MAX) {
+                LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\\n",
+                        __func__, device, device_graphs.size());
+                device_graphs.clear();
+            }
+            device_graphs[cgraph->uid] = graph_generation;""",
+    ),
+)
+
+_RPC_GRAPH_INVALIDATION = """    for (auto & sgs : stored_graphs) {
+        for (auto & sg : sgs) {
+            sg.second.graph = nullptr;
+        }
+    }"""
 
 
 @dataclass(frozen=True)
@@ -176,10 +230,26 @@ def patch_rpc_source(text: str) -> str:
 
     if "GGML_RPC_NO_HASH_CACHE" in text or "Connect Dual Spark: RPC hash cache disabled" in text:
         raise ValueError("RPC source is already patched")
-    if text.count(_RPC_CACHE_FUNCTION) != 1:
+    variants = (
+        (_RPC_CACHE_FUNCTION, _PATCHED_RPC_CACHE_FUNCTION),
+        (_RPC_CACHE_FUNCTION_V2, _PATCHED_RPC_CACHE_FUNCTION.replace(
+            "const ggml_tensor * tensor, size_t size",
+            "const rpc_dispatcher & dispatcher, const ggml_tensor * tensor, size_t size",
+        ).replace("return size > HASH_THRESHOLD", "return dispatcher.get_send_tensor_hash() && size > HASH_THRESHOLD")),
+    )
+    if sum(text.count(original) for original, _ in variants) != 1:
         raise ValueError("RPC source drift: expected exactly one supported rpc_use_hash_cache function")
-    patched = text.replace(_RPC_CACHE_FUNCTION, _PATCHED_RPC_CACHE_FUNCTION, 1)
+    original, replacement = next(pair for pair in variants if pair[0] in text)
+    patched = text.replace(original, replacement, 1)
+    if original == _RPC_CACHE_FUNCTION_V2 and _RPC_GRAPH_COMPUTE in text and _RPC_DEVICE_INTERFACE not in text:
+        raise ValueError("RPC async staging source drift: missing device interface")
     if _RPC_DEVICE_INTERFACE in text:
+        if original == _RPC_CACHE_FUNCTION_V2:
+            if (text.count(_RPC_GRAPH_INVALIDATION) != 1
+                    or any(text.count(before) != 1 for before, _ in _RPC_GRAPH_GENERATION_EDITS)):
+                raise ValueError("RPC graph cache source drift: unsupported generation contract")
+            for before, after in _RPC_GRAPH_GENERATION_EDITS:
+                patched = patched.replace(before, after, 1)
         expected = (_RPC_DEVICE_INTERFACE, _RPC_HOST_BUFFER_DISABLED, _RPC_HOST_BUFFER_NULL,
                     "/* .async                 = */ true,", "/* .events                = */ true,")
         if any(text.count(marker) != 1 for marker in expected):

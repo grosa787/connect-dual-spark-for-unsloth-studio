@@ -41,9 +41,13 @@ runtime_paths=(
     "dual_spark/fastload.py"
     "dual_spark/fastload_manager.py"
     "dual_spark/update_proxy.py"
+    "dual_spark/studio_dfly2.py"
     "dual_spark/patches/rpc-no-hash-cache.patch"
     "dual_spark/patches/rpc-async-staging.patch"
     "dual_spark/patches/rpc-graph-cache-profile.patch"
+    "dual_spark/patches/rpc-graph-cache-generation.patch"
+    "dual_spark/patches/dfly2-b12827.patch"
+    "dual_spark/patches/studio-dfly2-2026.11.12.patch"
 )
 
 for source_path in \

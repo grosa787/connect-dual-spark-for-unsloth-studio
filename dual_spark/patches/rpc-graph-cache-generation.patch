@@ -1,0 +1,68 @@
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index b024254..ee44735 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -653,6 +653,7 @@ public:
+     void synchronize();
+     void busy_spin_acquire();
+     void busy_spin_release();
++    void free_buffer(uint64_t remote_ptr);
+     void graph_compute(uint32_t device, const ggml_cgraph * cgraph);
+ 
+     bool start(const std::string & endpoint);
+@@ -682,7 +683,8 @@ private:
+     };
+ 
+     std::mutex graph_mutex;
+-    std::unordered_map<uint32_t, std::unordered_set<uint64_t>> graph_uids;
++    uint64_t graph_generation = 0;
++    std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint64_t>> graph_generations;
+ 
+     rpc_msg_queue queue;
+     socket_ptr    sock;
+@@ -865,10 +867,17 @@ static std::shared_ptr<rpc_dispatcher> get_dispatcher(const std::string & endpoi
+     return dispatcher;
+ }
+ 
++void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
++    std::lock_guard<std::mutex> lock(graph_mutex);
++    call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
++    // The server invalidates all graphs on this connection but keeps their UIDs for eviction.
++    ++graph_generation;
++}
++
+ static void ggml_backend_rpc_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
+     LOG_DBG2("[%s] remote_ptr: 0x%" PRIx64 "\n", __func__, ctx->remote_ptr);
+-    ctx->dispatcher->call<RPC_CMD_FREE_BUFFER>({ ctx->remote_ptr });
++    ctx->dispatcher->free_buffer(ctx->remote_ptr);
+     delete ctx;
+ }
+ 
+@@ -1323,19 +1332,20 @@ static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, c
+ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) {
+     std::lock_guard<std::mutex> lock(graph_mutex);
+     GGML_ASSERT(cgraph->n_nodes > 0);
+-    auto & device_graph_uids = graph_uids[device];
+-    bool reuse = cgraph->uid != 0 && device_graph_uids.count(cgraph->uid) > 0;
++    auto & device_graphs = graph_generations[device];
++    const auto it = device_graphs.find(cgraph->uid);
++    const bool reuse = it != device_graphs.end() && it->second == graph_generation;
+     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, reuse: %s\n", __func__, device, cgraph->uid, cgraph->n_nodes, reuse ? "yes" : "no");
+     if (reuse) {
+         call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, cgraph->uid });
+     } else {
+         if (cgraph->uid != 0) {
+-            if (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
++            if (device_graphs.size() >= GRAPH_CACHE_MAX) {
+                 LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
+-                        __func__, device, device_graph_uids.size());
+-                device_graph_uids.clear();
++                        __func__, device, device_graphs.size());
++                device_graphs.clear();
+             }
+-            device_graph_uids.insert(cgraph->uid);
++            device_graphs[cgraph->uid] = graph_generation;
+         }
+         rpc_writer writer = serialize_graph(device, cgraph, this);
+         LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());

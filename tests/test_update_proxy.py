@@ -14,6 +14,41 @@ class UpdateProxyTests(unittest.TestCase):
             submodule_search_locations=[str(studio_directory)],
         )
 
+    def test_real_install_integrates_studio_before_refresh_and_readonly_skips_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); studio=root/'studio'; studio.mkdir()
+            (studio/'install_llama_prebuilt.py').write_text('# official\n')
+            (root/'patches').mkdir(); (root/'patches/dfly2-b12827.patch').write_text('engine')
+            (root/'studio_dfly2.py').write_text('# helper\n')
+            calls=[]
+            def process(command,**kwargs):
+                calls.append(command)
+                return SimpleNamespace(returncode=0)
+            args=dict(find_spec=lambda name:self._studio_spec(studio),run_process=process,
+                      executable='python',proxy_path=root/'update_proxy.py',manager_path=root/'fastload_manager.py')
+            self.assertEqual(run_proxy(['--install-dir=/llama'],**args),0)
+            self.assertEqual([Path(c[1]).name for c in calls],['install_llama_prebuilt.py','studio_dfly2.py','fastload_manager.py'])
+            self.assertIn(str(studio/'backend'),calls[1])
+            calls.clear()
+            self.assertEqual(run_proxy(['--resolve-prebuilt','--install-dir=/llama'],**args),0)
+            self.assertEqual(len(calls),1)
+
+    def test_failed_studio_integration_does_not_refresh(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); studio=root/'studio'; studio.mkdir()
+            (studio/'install_llama_prebuilt.py').touch()
+            (root/'patches').mkdir(); (root/'patches/dfly2-b12827.patch').touch()
+            (root/'studio_dfly2.py').touch()
+            calls=[]
+            def process(command,**kwargs):
+                calls.append(command)
+                return SimpleNamespace(returncode=0 if len(calls)==1 else 7)
+            result=run_proxy(['--install-dir=/llama'],find_spec=lambda name:self._studio_spec(studio),
+                             run_process=process,executable='python',stderr=io.StringIO(),
+                             proxy_path=root/'update_proxy.py',manager_path=root/'fastload_manager.py')
+            self.assertEqual(result,7)
+            self.assertEqual(len(calls),2)
+
     def test_successful_install_is_forwarded_then_refreshed(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

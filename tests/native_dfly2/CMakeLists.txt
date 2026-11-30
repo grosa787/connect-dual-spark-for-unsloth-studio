@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.16)
+project(native_dfly2_test LANGUAGES C CXX)
+
+set(BUILD_SHARED_LIBS OFF)
+set(LLAMA_BUILD_IS_DEV OFF)
+set(GGML_METAL OFF)
+set(GGML_CUDA OFF)
+set(GGML_RPC OFF)
+set(GGML_ACCELERATE OFF)
+add_subdirectory("${LLAMA_SOURCE_DIR}" llama)
+
+add_executable(native_dfly2 native.cpp)
+target_compile_features(native_dfly2 PRIVATE cxx_std_17)
+target_include_directories(native_dfly2 PRIVATE "${LLAMA_SOURCE_DIR}/src" "${LLAMA_SOURCE_DIR}/vendor")
+target_link_libraries(native_dfly2 PRIVATE llama ggml)
+set_target_properties(native_dfly2 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

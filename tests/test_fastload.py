@@ -24,6 +24,32 @@ static bool rpc_use_hash_cache(const ggml_tensor * tensor, size_t size) {
 """
 
 
+def full_v2_rpc_fixture():
+    patch = Path(__file__).parents[1] / "dual_spark/patches/rpc-graph-cache-generation.patch"
+    hunks = []
+    for line in patch.read_text().splitlines(keepends=True):
+        if line.startswith("@@ "):
+            hunks.append([])
+        elif hunks and line.startswith((" ", "-")):
+            hunks[-1].append(line[1:])
+    source = RPC_FUNCTION.replace(
+        "const ggml_tensor * tensor, size_t size",
+        "const rpc_dispatcher & dispatcher, const ggml_tensor * tensor, size_t size",
+    ).replace("return size > HASH_THRESHOLD", "return dispatcher.get_send_tensor_hash() && size > HASH_THRESHOLD")
+    return source + "\n".join("".join(hunk) for hunk in hunks) + """
+/* .async                 = */ true,
+/* .events                = */ true,
+/* .host_buffer           = */ false,
+/* .get_host_buffer_type = */ NULL,
+static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
+    for (auto & sgs : stored_graphs) {
+        for (auto & sg : sgs) {
+            sg.second.graph = nullptr;
+        }
+    }
+"""
+
+
 class InstalledTree:
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -143,6 +169,70 @@ class UpstreamIdentityTests(unittest.TestCase):
 
 
 class RpcPatchTests(unittest.TestCase):
+    def test_rejects_a_server_that_discards_uid_keys_on_buffer_free(self):
+        source = full_v2_rpc_fixture().replace("sg.second.graph = nullptr;", "stored_graphs.clear();")
+        with self.assertRaisesRegex(ValueError, "generation contract"):
+            patch_rpc_source(source)
+
+    def test_v2_full_dispatcher_invalidates_generations_and_preserves_eviction_keys(self):
+        source = full_v2_rpc_fixture()
+        patched = patch_rpc_source(source)
+        self.assertIn("std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint64_t>> graph_generations;", patched)
+        self.assertIn("void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {\n    std::lock_guard<std::mutex> lock(graph_mutex);\n    call<RPC_CMD_FREE_BUFFER>({ remote_ptr });", patched)
+        self.assertIn("++graph_generation;", patched)
+        self.assertIn("it->second == graph_generation", patched)
+        self.assertIn("if (device_graphs.size() >= GRAPH_CACHE_MAX)", patched)
+        self.assertIn("device_graphs[cgraph->uid] = graph_generation;", patched)
+        free_body = patched.split("void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn(".clear()", free_body)
+        self.assertNotIn(".erase(", free_body)
+        self.assertEqual(patched.count("void rpc_dispatcher::free_buffer("), 1)
+        with self.assertRaisesRegex(ValueError, "already patched"):
+            patch_rpc_source(patched)
+
+    def test_v2_dispatcher_drift_is_rejected(self):
+        source = full_v2_rpc_fixture()
+        for original in ("void busy_spin_release();", "ctx->dispatcher->call<RPC_CMD_FREE_BUFFER>",
+                         "if (device_graph_uids.size() >= GRAPH_CACHE_MAX)",
+                         "device_graph_uids.insert(cgraph->uid);"):
+            with self.subTest(original=original):
+                with self.assertRaisesRegex(ValueError, "graph cache source drift"):
+                    patch_rpc_source(source.replace(original, original[:-1] + "_drift" + original[-1:], 1))
+
+    def test_v2_dispatcher_duplicate_anchor_is_rejected(self):
+        source = full_v2_rpc_fixture()
+        marker = "    ctx->dispatcher->call<RPC_CMD_FREE_BUFFER>({ ctx->remote_ptr });\n"
+        with self.assertRaisesRegex(ValueError, "graph cache source drift"):
+            patch_rpc_source(source.replace(marker, marker + marker, 1))
+
+    def test_v2_dispatcher_rejects_missing_device_interface(self):
+        source = full_v2_rpc_fixture().replace(
+            "static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {",
+            "static const struct ggml_backend_device_i changed_device = {",
+        )
+        with self.assertRaisesRegex(ValueError, "source drift"):
+            patch_rpc_source(source)
+
+    def test_v2_generation_matches_the_distributed_patch_asset(self):
+        patch = Path(__file__).parents[1] / "dual_spark/patches/rpc-graph-cache-generation.patch"
+        patched = patch_rpc_source(full_v2_rpc_fixture())
+        for line in patch.read_text().splitlines():
+            if line.startswith("+") and not line.startswith("+++") and line[1:].strip():
+                self.assertIn(line[1:], patched)
+            elif line.startswith("-") and not line.startswith("---") and line[1:].strip():
+                self.assertNotIn(line[1:], patched)
+
+    def test_dispatcher_negotiated_cache_preserves_server_capability_check(self):
+        source = RPC_FUNCTION.replace(
+            "const ggml_tensor * tensor, size_t size",
+            "const rpc_dispatcher & dispatcher, const ggml_tensor * tensor, size_t size",
+        ).replace("return size > HASH_THRESHOLD", "return dispatcher.get_send_tensor_hash() && size > HASH_THRESHOLD")
+        patched = patch_rpc_source(source)
+        self.assertIn('if (std::getenv("GGML_RPC_NO_HASH_CACHE"))', patched)
+        self.assertIn("return dispatcher.get_send_tensor_hash() && size > HASH_THRESHOLD", patched)
+        with self.assertRaisesRegex(ValueError, "source drift"):
+            patch_rpc_source(source + RPC_FUNCTION)
+
     def test_patches_the_current_function_once_and_preserves_default_return(self):
         patched = patch_rpc_source(RPC_FUNCTION)
 

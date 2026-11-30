@@ -43,11 +43,14 @@ def model_command(binary, args, endpoints, mode='both'):
         if not endpoints: raise RuntimeError('Второй Spark недоступен.')
         endpoints = endpoints[:1]
         devices = ['RPC0']
+    from .model_policy import draft_device
+    draft = draft_device(args, devices)
     command = [str(binary), *clean]
     if endpoints: command += ['--rpc', ','.join(endpoints)]
     command += ['--device', ','.join(devices), '--split-mode', 'layer' if len(devices)>1 else 'none', '--n-gpu-layers', 'all']
+    if draft is not None or len(devices)==1:
+        command += ['--spec-draft-device', draft if draft is not None else devices[0]]
     if len(devices)==1:
-        command += ['--spec-draft-device', devices[0]]
         if '--no-mmproj-offload' not in args: command += ['--mmproj-device', devices[0]]
     if len(devices)>1:
         q8 = any('DeepSeek-V4-Flash-Vision-Exp-UD-Q8_K_XL-' in arg for arg in args)
@@ -150,6 +153,11 @@ def main():
         if not reachable(selected): raise SystemExit('Выбран второй Spark, но он недоступен.')
         peers = [selected]
     informational = any(a in ('--help','-h','--version') for a in args)
+    if not informational and '--list-devices' not in args:
+        from .model_policy import draft_device
+        endpoints = [] if mode=='first' else [c['rpc'] for c in peers]
+        devices = ['RPC0'] if mode=='second' else ['CUDA0'] + ['RPC'+str(i) for i in range(len(endpoints))]
+        draft_device(args, devices, [c['rpc'] for c in runtime['peers']], endpoints)
     if informational or mode=='first' or not peers:
         binary = Path(runtime['peers'][0]['upstream_root'])/'build/bin/llama-server'
         if not informational:

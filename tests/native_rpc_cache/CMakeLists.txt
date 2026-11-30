@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.16)
+project(native_rpc_cache_test LANGUAGES C CXX)
+
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+set(GGML_RPC ON CACHE BOOL "" FORCE)
+set(GGML_RPC_RDMA OFF CACHE BOOL "" FORCE)
+set(GGML_METAL OFF CACHE BOOL "" FORCE)
+set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+set(GGML_ACCELERATE OFF CACHE BOOL "" FORCE)
+set(GGML_BLAS OFF CACHE BOOL "" FORCE)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_subdirectory("${LLAMA_SOURCE_DIR}/ggml" ggml)
+
+add_executable(rpc_cache_worker "${LLAMA_SOURCE_DIR}/tools/rpc/rpc-server.cpp")
+target_link_libraries(rpc_cache_worker PRIVATE ggml ggml-rpc)
+target_compile_features(rpc_cache_worker PRIVATE cxx_std_17)
+
+add_executable(rpc_cache_client native.cpp)
+target_include_directories(rpc_cache_client PRIVATE "${LLAMA_SOURCE_DIR}/ggml/src")
+target_link_libraries(rpc_cache_client PRIVATE ggml ggml-rpc)
+target_compile_features(rpc_cache_client PRIVATE cxx_std_17)

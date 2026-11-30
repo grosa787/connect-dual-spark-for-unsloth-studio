@@ -73,7 +73,8 @@ class OperationsTests(unittest.TestCase):
             installer.guard_link = installer.upstream / "llama-server"
             installer.source = home / ".local/share/connect-dual-spark/llama-src"
             installer.unit = home / ".config/systemd/user/connect-dual-spark-studio.service"
-            installer.configure_studio()
+            with patch('dual_spark.operations._tcp_open',return_value=False):
+                installer.configure_studio()
 
             environment = (home / ".config/environment.d/90-connect-dual-spark.conf").read_text()
             self.assertIn(f"LLAMA_SERVER_PATH={installer.guard_link}", environment)
@@ -83,6 +84,32 @@ class OperationsTests(unittest.TestCase):
             self.assertTrue((installer.unit.parent / "connect-dual-spark-refresh.path").is_file())
             self.assertTrue((installer.unit.parent / "connect-dual-spark-refresh.service").is_file())
             self.assertIn(["systemctl", "--user", "enable", "--now", "connect-dual-spark-refresh.path"], commands)
+
+    def test_existing_studio_integration_precedes_restart_or_next_start(self):
+        for active, model, occupied in ((True,False,False),(False,False,False),(True,True,False),(False,True,False),(False,False,True)):
+            with self.subTest(active=active,model=model,occupied=occupied), tempfile.TemporaryDirectory() as temp:
+                events=[]
+                class Runner:
+                    def run(self, args, **kwargs):
+                        if args[:3]==['systemctl','--user','is-active']:
+                            return 'active\n' if active else 'inactive\n'
+                        if args[:3]==['systemctl','--user','restart']:
+                            events.append('restart')
+                        return ''
+                installer=Installer(Runner()); home=Path(temp)
+                installer.home=home; installer.peer=self.peer
+                installer.upstream=home/'.unsloth/llama.cpp'; installer.guard_link=installer.upstream/'llama-server'
+                installer.unit=home/'.config/systemd/user/connect-dual-spark-studio.service'
+                installer.studio=home/'.unsloth/studio/unsloth_studio/bin/unsloth'
+                with patch.object(installer,'_host_model_active',return_value=model), \
+                     patch('dual_spark.operations._tcp_open',return_value=occupied), \
+                     patch('dual_spark.operations.reconcile_studio_dfly2',side_effect=lambda *a,**k:events.append('integrate')):
+                    if active and model:
+                        with self.assertRaisesRegex(RuntimeError,'Unload'): installer.configure_studio()
+                    else:
+                        installer.configure_studio()
+                expected=[] if model or occupied else ['integrate','restart'] if active else ['integrate']
+                self.assertEqual(events,expected)
 
     def test_existing_owned_worker_service_executable_is_reused_for_migration(self):
         installer = Installer(object())
@@ -145,10 +172,13 @@ class OperationsTests(unittest.TestCase):
         installer = Installer(Runner())
         with patch.object(installer, "_host_model_active", return_value=False), \
              patch.object(installer, "detect_cluster", side_effect=lambda: events.append(("detect",))), \
+             patch("dual_spark.operations.reconcile_studio_dfly2", side_effect=lambda *a, **k: events.append(("studio-integration",))), \
              patch.object(installer, "refresh", side_effect=lambda: events.append(("refresh",))):
             installer.update_unsloth()
         labels = [event[0] for event in events]
         self.assertLess(labels.index("detect"), labels.index("update"))
+        self.assertLess(labels.index("update"), labels.index("studio-integration"))
+        self.assertLess(labels.index("studio-integration"), labels.index("refresh"))
         self.assertLess(labels.index("update"), labels.index("refresh"))
         self.assertIn(("run", ["systemctl", "--user", "stop", installer.unit.name]), events)
         self.assertIn(("run", ["systemctl", "--user", "start", installer.unit.name]), events)

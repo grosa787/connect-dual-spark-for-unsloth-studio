@@ -63,6 +63,16 @@ class FakeRunner:
         self.worker_runtime_valid = True
         self.runtime_mismatch_after_clean = False
         self.repair_pending = False
+        self.engine_source = {}
+        self.worker_engine_source_valid = True
+
+    def apply_engine_patch(self, source: Path, asset: Path):
+        self.events.append(("apply-engine-patch", source))
+        return CommandRunner().apply_engine_patch(source, asset)
+
+    def worker_engine_source_matches(self, config, release_id, expected_hashes):
+        self.events.append(("verify-worker-engine-source", release_id))
+        return self.worker_engine_source_valid and self.engine_source == expected_hashes
 
     def build_host(self, source: Path, flags, identity) -> Path:
         self.events.append(("build-host", identity.release_tag, tuple(flags)))
@@ -74,8 +84,16 @@ class FakeRunner:
         binary.chmod(0o755)
         return binary
 
-    def stage_worker(self, source: Path, release_id: str, config, flags, *, clean=False, expected_sha256=None) -> str:
+    def stage_worker(self, source: Path, release_id: str, config, flags, *, clean=False,
+                     expected_sha256=None, engine_source_sha256=None) -> str:
         self.events.append(("build-worker", release_id, tuple(flags), clean))
+        if engine_source_sha256:
+            self.engine_source = {
+                name: hashlib.sha256((source / name).read_bytes()).hexdigest()
+                for name in engine_source_sha256
+            }
+            if not self.worker_engine_source_matches(config, release_id, engine_source_sha256):
+                raise RuntimeError("Worker source identity mismatch for DFly2 engine")
         if self.fail_worker_build:
             raise RuntimeError("worker build failed")
         self.worker_staged_valid = True
@@ -577,6 +595,186 @@ class FastloadManagerTests(ManagerFixture):
         self.assertEqual(result.state, "current")
         self.assertTrue(managed_link.is_symlink())
         self.assertEqual(managed_link.resolve(), self.guard.resolve())
+
+
+class EnginePatchTests(ManagerFixture):
+    def setUp(self):
+        super().setUp()
+        self.official.write(release="b12827-mix-034de92", commit="27ded53d092fdcefcae41209805c6c3ff285b058")
+
+    def test_old_source_keeps_legacy_release_with_packaged_patch(self):
+        self.official.write(release="b12128-test", commit="ec11f8920")
+        legacy = self.seed_current()
+        self.write_engine_patch(original="# deliberately incompatible source")
+
+        self.assertEqual(self.manager.refresh(self.config).build_id, legacy.name)
+        status = self.manager.status(self.config)
+        self.assertEqual(status["state"], "current")
+        self.assertEqual(status["dfly2"], "unsupported-source")
+        self.assertIn("DFly2 is inactive", status["message"])
+        self.assertNotIn("apply-engine-patch", [event[0] for event in self.runner.events])
+        self.assertNotIn("build-host", [event[0] for event in self.runner.events])
+
+    def test_matching_build_number_with_different_commit_is_not_eligible(self):
+        self.official.write(release="b12827-mix-034de92", commit="2" * 40)
+        self.write_engine_patch()
+        identity = read_upstream_identity(self.official.root)
+        source = self.official.root / "ggml/src/ggml-rpc/ggml-rpc.cpp"
+        rpc_digest = hashlib.sha256(patch_rpc_source(source.read_text()).encode()).hexdigest()
+
+        result = self.manager.refresh(self.config)
+
+        self.assertEqual(result.build_id, build_id(identity, rpc_digest, CMAKE_FLAGS))
+        self.assertEqual(self.manager.status(self.config)["dfly2"], "unsupported-source")
+        manifest = json.loads((self.manager.current_link / "manifest.json").read_text())
+        self.assertNotIn("enginepatch_sha256", manifest)
+
+    def write_engine_patch(self, replacement="# engine fixture", original="# fixture"):
+        asset = self.base / "patches/dfly2-b12827.patch"
+        asset.parent.mkdir(exist_ok=True)
+        asset.write_text(
+            "diff --git a/CMakeLists.txt b/CMakeLists.txt\n"
+            "--- a/CMakeLists.txt\n"
+            "+++ b/CMakeLists.txt\n"
+            "@@ -1 +1 @@\n"
+            f"-{original}\n+{replacement}\n",
+            encoding="utf-8",
+        )
+        return asset
+
+    def test_installed_patch_changes_identity_and_is_applied_to_both_builds(self):
+        legacy = self.seed_current()
+        previous = json.loads((legacy / "manifest.json").read_text())
+        patch = self.write_engine_patch()
+
+        first = self.manager.refresh(self.config)
+
+        self.assertEqual(first.state, "promoted")
+        self.assertNotEqual(first.build_id, legacy.name)
+        source = self.manager.current_link / "source"
+        self.assertEqual((self.official.root / "CMakeLists.txt").read_text(), "# fixture\n")
+        self.assertEqual((source / "CMakeLists.txt").read_text(), "# engine fixture\n")
+        manifest = json.loads((self.manager.current_link / "manifest.json").read_text())
+        self.assertEqual(manifest["enginepatch_sha256"], hashlib.sha256(patch.read_bytes()).hexdigest())
+        self.assertEqual(manifest["patch_digest"], previous["patch_digest"])
+        self.assertEqual(self.runner.engine_source, manifest["engine_source_sha256"])
+        self.assertEqual(self.runner.worker_current, first.build_id)
+        self.assertEqual(self.manager.refresh(self.config).state, "current")
+        self.assertEqual(self.manager.status(self.config)["dfly2"], "active")
+
+        self.write_engine_patch(replacement="# revised engine fixture")
+        self.assertEqual(self.manager.status(self.config)["dfly2"], "pending")
+        second = self.manager.refresh(self.config)
+
+        self.assertEqual(second.state, "promoted")
+        self.assertNotEqual(second.build_id, first.build_id)
+        self.assertEqual((source / "CMakeLists.txt").read_text(), "# revised engine fixture\n")
+
+    def test_pair_manager_uses_shared_installed_patch(self):
+        self.write_engine_patch()
+        pair_base = self.base / "pairs/worker3"
+        pair_base.mkdir(parents=True)
+        (pair_base / self.guard.name).write_bytes(self.guard.read_bytes())
+        manager = FastloadManager(pair_base, runner=self.runner, model_active=lambda: False,
+                                  progress=lambda message: None)
+        self.runner.current_link = manager.current_link
+        config = {**self.config, "binary": str(manager.current_link / "source/build/bin/llama-server")}
+
+        result = manager.refresh(config)
+
+        self.assertEqual(result.state, "promoted")
+        self.assertEqual((manager.current_link / "source/CMakeLists.txt").read_text(), "# engine fixture\n")
+
+    def test_patch_drift_keeps_previous_release_selected(self):
+        old = self.seed_current()
+        self.write_engine_patch(original="# different upstream")
+
+        with self.assertRaisesRegex(RuntimeError, "DFly2 engine patch source drift"):
+            self.manager.refresh(self.config)
+
+        self.assertEqual(self.manager.current_link.readlink().name, old.name)
+        self.assertEqual(self.runner.worker_current, old.name)
+        self.assertFalse(any(event[0] in {"build-host", "build-worker", "select-worker"}
+                             for event in self.runner.events))
+
+    def test_worker_source_mismatch_never_promotes(self):
+        old = self.seed_current()
+        self.write_engine_patch()
+        self.runner.worker_engine_source_valid = False
+
+        with self.assertRaisesRegex(RuntimeError, "Worker source identity mismatch"):
+            self.manager.refresh(self.config)
+
+        self.assertEqual(self.manager.current_link.readlink().name, old.name)
+        self.assertEqual(self.runner.worker_current, old.name)
+        self.assertNotIn("select-worker", [event[0] for event in self.runner.events])
+
+    def test_worker_source_drift_marks_release_stale_even_when_binaries_match(self):
+        self.write_engine_patch()
+        self.manager.refresh(self.config)
+        self.runner.worker_engine_source_valid = False
+
+        self.assertEqual(self.manager.status(self.config)["state"], "stale")
+
+    def test_replacing_engine_patch_during_build_never_promotes(self):
+        old = self.seed_current()
+        self.write_engine_patch()
+        build_host = self.runner.build_host
+
+        def replace_patch(source, flags, identity):
+            artifact = build_host(source, flags, identity)
+            self.write_engine_patch(replacement="# replacement during staging")
+            return artifact
+
+        with patch.object(self.runner, "build_host", side_effect=replace_patch):
+            with self.assertRaisesRegex(RuntimeError, "DFly2 engine patch changed while staging"):
+                self.manager.refresh(self.config)
+
+        self.assertEqual(self.manager.current_link.readlink().name, old.name)
+        self.assertEqual(self.runner.worker_current, old.name)
+        self.assertNotIn("select-worker", [event[0] for event in self.runner.events])
+
+    def test_applying_inside_git_worktree_updates_copied_source_only(self):
+        patch = self.write_engine_patch()
+        workspace = self.root / "workspace"
+        copied = workspace / "release/source"
+        copied.mkdir(parents=True)
+        subprocess.run(["git", "-C", workspace, "init", "--quiet"], check=True)
+        target = copied / "CMakeLists.txt"
+        target.write_text("# fixture\n")
+
+        hashes = CommandRunner().apply_engine_patch(copied, patch)
+
+        self.assertEqual(target.read_text(), "# engine fixture\n")
+        self.assertEqual(hashes, {"CMakeLists.txt": hashlib.sha256(target.read_bytes()).hexdigest()})
+        self.assertEqual((self.official.root / target.name).read_text(), "# fixture\n")
+
+    def test_corrupt_engine_source_is_not_reused_or_overwritten_in_place(self):
+        self.write_engine_patch()
+        selected = self.manager.refresh(self.config)
+        source = self.manager.current_link / "source/CMakeLists.txt"
+        source.write_text("# corrupted engine fixture\n")
+
+        self.assertEqual(self.manager.status(self.config)["state"], "stale")
+        with self.assertRaisesRegex(RuntimeError, "refusing to overwrite"):
+            self.manager.refresh(self.config)
+
+        self.assertEqual(self.manager.current_link.readlink().name, selected.build_id)
+        self.assertEqual(source.read_text(), "# corrupted engine fixture\n")
+
+    def test_corrupt_engine_manifest_digest_is_not_current(self):
+        self.write_engine_patch()
+        selected = self.manager.refresh(self.config)
+        path = self.manager.current_link / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["enginepatch_sha256"] = "f" * 64
+        path.write_text(json.dumps(manifest))
+
+        self.assertEqual(self.manager.status(self.config)["state"], "stale")
+        with self.assertRaisesRegex(RuntimeError, "refusing to overwrite"):
+            self.manager.refresh(self.config)
+
+        self.assertEqual(self.manager.current_link.readlink().name, selected.build_id)
 
 
 class CliTests(ManagerFixture):

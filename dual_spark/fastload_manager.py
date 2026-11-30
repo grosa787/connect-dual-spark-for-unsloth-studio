@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import fcntl
@@ -45,6 +46,8 @@ HOST_BINARY = Path("source/build/bin/llama-server")
 HOST_RPC_LIBRARY = Path("source/build/bin/libggml-rpc.so")
 WORKER_BINARY = Path("source/build/bin/ggml-rpc-server")
 MANIFEST = Path("manifest.json")
+ENGINE_PATCH = Path("patches/dfly2-b12827.patch")
+ENGINE_SOURCE_COMMIT = "27ded53d092fdcefcae41209805c6c3ff285b058"
 
 CMAKE_FLAGS = (
     "-DGGML_CUDA=ON",
@@ -120,6 +123,30 @@ class RefreshResult:
     build_id: str
     changed: bool
     message: str
+
+
+@dataclass(frozen=True)
+class EnginePatch:
+    content: bytes
+    sha256: str
+
+
+def _engine_source_matches(source: Path, hashes: object) -> bool:
+    if not isinstance(hashes, dict) or not hashes:
+        return False
+    for name, digest in hashes.items():
+        if not isinstance(name, str) or not isinstance(digest, str):
+            return False
+        relative = Path(name)
+        if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+            return False
+        path = source / relative
+        try:
+            if not path.resolve().is_relative_to(source.resolve()) or _sha256(path) != digest:
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def _sha256(path: Path) -> str:
@@ -332,6 +359,24 @@ class CommandRunner:
         if release_number and not re.search(rf"\b(?:b)?{re.escape(release_number.group(1))}\b", lowered):
             raise RuntimeError("Built llama-server version does not match the installed b-number")
 
+    def apply_engine_patch(self, source: Path, asset: Path) -> dict[str, str]:
+        source = source.resolve()
+        asset = asset.resolve()
+        env = {key: value for key, value in os.environ.items()
+               if key not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"}}
+        env["GIT_CEILING_DIRECTORIES"] = os.fspath(source.parent)
+        command = ["git", "-C", source, "apply"]
+        try:
+            self._run([*command, "--check", "--", asset], env=env)
+            stats = self._run([*command, "--numstat", "-z", "--", asset], env=env).stdout
+            files = [Path(entry.split("\t", 2)[2]) for entry in stats.rstrip("\0").split("\0") if entry]
+            if not files or any(not path.parts or path.is_absolute() or ".." in path.parts for path in files):
+                raise ValueError("DFly2 engine patch has invalid source paths")
+            self._run([*command, "--", asset], env=env)
+            return {path.as_posix(): _sha256(source / path) for path in files}
+        except (OSError, RuntimeError, ValueError, IndexError) as exc:
+            raise RuntimeError(f"DFly2 engine patch source drift or application failed: {exc}") from exc
+
     def build_host(self, source: Path, flags: Sequence[str], identity: UpstreamIdentity) -> Path:
         build_dir = source / "build"
         self._run(["cmake", "-S", source, "-B", build_dir, "-G", "Unix Makefiles", *flags])
@@ -349,7 +394,8 @@ class CommandRunner:
 
     def stage_worker(self, source: Path, release_id: str, config: Mapping[str, object],
                      flags: Sequence[str], *, clean: bool = False,
-                     expected_sha256: Optional[str] = None) -> str:
+                     expected_sha256: Optional[str] = None,
+                     engine_source_sha256: Optional[Mapping[str, str]] = None) -> str:
         if not re.fullmatch(r"[0-9a-f]{64}", release_id):
             raise ValueError("Worker release ID must be a SHA-256 digest")
         worker_base = Path(str(config["worker_home"])) / ".local/share/connect-dual-spark/fastload"
@@ -370,6 +416,8 @@ class CommandRunner:
                 remote_hash = self._remote(config, ["sha256sum", remote_source / relative]).stdout.split()
                 if not remote_hash or remote_hash[0] != _sha256(source / relative):
                     raise RuntimeError(f"Worker source identity mismatch for {relative}")
+            if engine_source_sha256 and not self.worker_engine_source_matches(config, release_id, engine_source_sha256):
+                raise RuntimeError("Worker source identity mismatch for DFly2 engine")
             self._remote_build(config, ["cmake", "-S", remote_source, "-B", build_dir, "-G", "Unix Makefiles", *flags])
             self._remote_build(config, ["cmake", "--build", build_dir, "--target", "ggml-rpc-server", "-j", "4"])
             worker_binary = release / WORKER_BINARY
@@ -389,6 +437,15 @@ class CommandRunner:
             self._worker_repair_backups = getattr(self, "_worker_repair_backups", [])
             self._worker_repair_backups.append((config, backup))
         return hash_output[0]
+
+    def worker_engine_source_matches(self, config: Mapping[str, object], release_id: str,
+                                     expected: Mapping[str, str]) -> bool:
+        source = (Path(str(config["worker_home"])) / ".local/share/connect-dual-spark/fastload"
+                  / "releases" / release_id / "source")
+        checked = self._remote(config, ["sha256sum", "--", *(source / name for name in expected)], check=False)
+        return checked.returncode == 0 and [
+            line.split(maxsplit=1)[0] for line in checked.stdout.splitlines() if line.strip()
+        ] == list(expected.values())
 
     def cleanup_worker_repairs(self) -> None:
         """Drop old mapped worker builds only after a new process was verified."""
@@ -678,23 +735,58 @@ class FastloadManager:
             return None
         return value if isinstance(value, dict) else None
 
-    @staticmethod
-    def _expected_release(root: Path, identity: UpstreamIdentity):
+    def _engine_patch_path(self) -> Path:
+        base = self.base_dir
+        if base.name == "worker3" and base.parent.name == "pairs":
+            base = base.parent.parent
+        return base / ENGINE_PATCH
+
+    def _engine_patch(self, identity: UpstreamIdentity) -> Optional[EnginePatch]:
+        if identity.source_commit != ENGINE_SOURCE_COMMIT:
+            return None
+        asset = self._engine_patch_path()
+        try:
+            content = asset.read_bytes()
+        except FileNotFoundError:
+            if asset.is_symlink():
+                raise
+            return None
+        return EnginePatch(content, hashlib.sha256(content).hexdigest())
+
+    def _expected_release(self, root: Path, identity: UpstreamIdentity):
         rpc_text = (root / RPC_SOURCE).read_text(encoding="utf-8")
         patched = patch_rpc_source(rpc_text)
         patch_digest = hashlib.sha256(patched.encode("utf-8")).hexdigest()
-        return build_id(identity, patch_digest, CMAKE_FLAGS), patch_digest, patched
+        release_id = build_id(identity, patch_digest, CMAKE_FLAGS)
+        engine = self._engine_patch(identity)
+        if engine is not None:
+            release_id = hashlib.sha256(f"{release_id}:{engine.sha256}".encode("ascii")).hexdigest()
+        return release_id, patch_digest, patched, engine
 
     @staticmethod
     def _manifest_record_matches(manifest: Mapping[str, object], identity: UpstreamIdentity,
                                  release_id: str, patch_digest: str,
-                                 config: Mapping[str, object], host_binary: Path, host_rpc: Path) -> bool:
+                                 config: Mapping[str, object], release: Path,
+                                 engine: Optional[EnginePatch]) -> bool:
+        expected_engine_digest = engine.sha256 if engine is not None else None
+        if manifest.get("enginepatch_sha256") != expected_engine_digest:
+            return False
+        if engine is not None:
+            try:
+                if _sha256(release / ENGINE_PATCH.name) != engine.sha256:
+                    return False
+            except OSError:
+                return False
+            if not _engine_source_matches(release / "source", manifest.get("engine_source_sha256")):
+                return False
         return (
             manifest.get("build_id") == release_id
             and manifest.get("patch_digest") == patch_digest
             and manifest.get("cmake_flags") == list(CMAKE_FLAGS)
             and manifest.get("worker_service") == config["worker_service"]
-            and manifest_matches(manifest, identity, {"host": host_binary, "host_rpc": host_rpc})
+            and manifest_matches(manifest, identity, {
+                "host": release / HOST_BINARY, "host_rpc": release / HOST_RPC_LIBRARY,
+            })
         )
 
     def _current_matches(self, config: Mapping[str, object], root: Path,
@@ -702,10 +794,9 @@ class FastloadManager:
         manifest = self._manifest()
         if manifest is None or manifest.get("upstream_identity") != asdict(identity):
             return False
-        release_id, patch_digest, _patched = self._expected_release(root, identity)
+        release_id, patch_digest, _patched, engine = self._expected_release(root, identity)
         if not self._manifest_record_matches(
-            manifest, identity, release_id, patch_digest, config,
-            self.current_link / HOST_BINARY, self.current_link / HOST_RPC_LIBRARY,
+            manifest, identity, release_id, patch_digest, config, self.current_link, engine,
         ):
             return False
         worker_hash = manifest.get("worker_binary_sha256")
@@ -716,6 +807,9 @@ class FastloadManager:
             and isinstance(worker_runtime, str)
             and bool(re.fullmatch(r"[0-9a-f]{64}", worker_runtime))
             and self.runner.worker_matches(config, release_id, worker_hash, worker_runtime)
+            and (engine is None or self.runner.worker_engine_source_matches(
+                config, release_id, manifest["engine_source_sha256"],
+            ))
         )
 
     def _lock(self):
@@ -749,27 +843,32 @@ class FastloadManager:
         manifest = self._manifest()
         current_id = manifest.get("build_id") if manifest else None
         try:
-            self._expected_release(root, identity)
+            _, _, _, engine = self._expected_release(root, identity)
             current = self._current_matches(checked, root, identity)
-        except (RuntimeError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             return {
                 "state": "degraded",
                 "message": str(exc),
                 "current_build_id": current_id,
                 "upstream_identity": asdict(identity),
+                "dfly2": "unverified",
             }
-        if current:
-            return {
-                "state": "current",
-                "message": "fastload matches the installed Unsloth source",
-                "current_build_id": current_id,
-                "upstream_identity": asdict(identity),
-            }
+        state = "current" if current else ("stale" if manifest else "missing")
+        message = ("fastload matches the installed Unsloth source" if current
+                   else "fastload does not match the installed Unsloth source")
+        if engine is not None:
+            dfly2 = "active" if current else "pending"
+        elif identity.source_commit != ENGINE_SOURCE_COMMIT and self._engine_patch_path().is_file():
+            dfly2 = "unsupported-source"
+            message += ". DFly2 is inactive for this llama.cpp source"
+        else:
+            dfly2 = "not-installed"
         return {
-            "state": "stale" if manifest else "missing",
-            "message": "fastload does not match the installed Unsloth source",
+            "state": state,
+            "message": message,
             "current_build_id": current_id,
             "upstream_identity": asdict(identity),
+            "dfly2": dfly2,
         }
 
     def ensure(self, config: Mapping[str, object], *, update_hook: bool = False,
@@ -803,7 +902,7 @@ class FastloadManager:
 
     def _prepare_release(self, config: Mapping[str, object], root: Path,
                          identity: UpstreamIdentity, release_id: str,
-                         patch_digest: str, patched: str):
+                         patch_digest: str, patched: str, engine: Optional[EnginePatch]):
         release = self.releases_dir / release_id
         existing_manifest = self._read_release_manifest(release)
         if existing_manifest is not None and self._manifest_record_matches(
@@ -812,8 +911,8 @@ class FastloadManager:
             release_id,
             patch_digest,
             config,
-            release / HOST_BINARY,
-            release / HOST_RPC_LIBRARY,
+            release,
+            engine,
         ):
             worker_hash = existing_manifest.get("worker_binary_sha256")
             worker_runtime = existing_manifest.get("worker_runtime_digest")
@@ -868,12 +967,24 @@ class FastloadManager:
         if copied_hashes != expected_hashes or read_upstream_identity(root) != identity:
             raise ValueError("Installed Unsloth tree changed while staging fastload source")
         (source / RPC_SOURCE).write_text(patched, encoding="utf-8")
-        self._progress("building versioned host llama-server (this can take several minutes)")
-        host_binary = self.runner.build_host(source, CMAKE_FLAGS, identity)
-        if Path(host_binary) != release / HOST_BINARY:
-            raise RuntimeError("Host builder returned a binary outside the versioned release")
-        self._progress("syncing source and building versioned worker ggml-rpc-server")
-        worker_hash = self.runner.stage_worker(source, release_id, config, CMAKE_FLAGS)
+        engine_source = {}
+        if engine is not None:
+            asset = release / ENGINE_PATCH.name
+            asset.write_bytes(engine.content)
+            self._progress("applying DFly2 engine patch to the versioned source")
+            engine_source = self.runner.apply_engine_patch(source, asset)
+            if not _engine_source_matches(source, engine_source) or _sha256(source / RPC_SOURCE) != patch_digest:
+                raise RuntimeError("DFly2 engine patch failed source verification")
+        self._progress("building host llama-server and worker ggml-rpc-server in parallel")
+        # The worker sync excludes the host build directory. Promotion still
+        # waits for both builds and the same runtime integrity checks.
+        with ThreadPoolExecutor(max_workers=1) as builds:
+            worker = builds.submit(self.runner.stage_worker, source, release_id, config, CMAKE_FLAGS,
+                                   engine_source_sha256=engine_source)
+            host_binary = self.runner.build_host(source, CMAKE_FLAGS, identity)
+            if Path(host_binary) != release / HOST_BINARY:
+                raise RuntimeError("Host builder returned a binary outside the versioned release")
+            worker_hash = worker.result()
         worker_runtime = self.runner.worker_runtime_digest(config, release_id)
         manifest = {
             "build_id": release_id,
@@ -888,6 +999,9 @@ class FastloadManager:
             "worker_runtime_digest": worker_runtime,
             "worker_service": config["worker_service"],
         }
+        if engine is not None:
+            manifest["enginepatch_sha256"] = engine.sha256
+            manifest["engine_source_sha256"] = engine_source
         _atomic_json(release / MANIFEST, manifest)
         return release_id, release, worker_hash
 
@@ -901,7 +1015,7 @@ class FastloadManager:
 
     def _stage_and_promote(self, config: Mapping[str, object], root: Path,
                            identity: UpstreamIdentity) -> RefreshResult:
-        release_id, patch_digest, patched = self._expected_release(root, identity)
+        release_id, patch_digest, patched, engine = self._expected_release(root, identity)
         if self._model_active():
             self._progress("active llama-server detected; deferring refresh before changing releases")
             return self._deferred(release_id)
@@ -917,9 +1031,10 @@ class FastloadManager:
         except (OSError, RuntimeError, ValueError) as exc:
             self._progress(f"old release cleanup deferred: {exc}")
         release_id, _release, worker_hash = self._prepare_release(
-            config, root, identity, release_id, patch_digest, patched
+            config, root, identity, release_id, patch_digest, patched, engine
         )
-        worker_runtime = self._read_release_manifest(_release).get("worker_runtime_digest")
+        manifest = self._read_release_manifest(_release) or {}
+        worker_runtime = manifest.get("worker_runtime_digest")
         if not isinstance(worker_runtime, str) or not re.fullmatch(r"[0-9a-f]{64}", worker_runtime):
             raise RuntimeError("Worker shared library manifest is missing")
         if self._model_active():
@@ -929,10 +1044,16 @@ class FastloadManager:
             if not selected or self._model_active():
                 self._progress("a model holds the selected pair; deferring promotion")
                 return self._deferred(release_id)
-            return self._promote_under_gate(config, root, release_id, worker_hash, worker_runtime)
+            if self._engine_patch(identity) != engine:
+                raise RuntimeError("DFly2 engine patch changed while staging the release")
+            return self._promote_under_gate(
+                config, root, release_id, worker_hash, worker_runtime,
+                manifest.get("engine_source_sha256") if engine is not None else None,
+            )
 
     def _promote_under_gate(self, config: Mapping[str, object], root: Path,
-                            release_id: str, worker_hash: str, worker_runtime: str) -> RefreshResult:
+                            release_id: str, worker_hash: str, worker_runtime: str,
+                            engine_source: Optional[Mapping[str, str]]) -> RefreshResult:
         """Caller holds the exclusive selection gate until both nodes agree."""
         old_host = self.current_link.readlink() if self.current_link.is_symlink() else None
         old_worker = None
@@ -940,11 +1061,14 @@ class FastloadManager:
         legacy_launcher = False
         worker_selection_attempted = False
         try:
-            if not self.runner.worker_staged_matches(config, release_id, worker_hash, worker_runtime):
+            worker_ready = self.runner.worker_staged_matches(config, release_id, worker_hash, worker_runtime)
+            if worker_ready and engine_source:
+                worker_ready = self.runner.worker_engine_source_matches(config, release_id, engine_source)
+            if not worker_ready:
                 self._progress("rebuilding a missing or changed worker release under the selection gate")
                 rebuilt = self.runner.stage_worker(
                     self.releases_dir / release_id / "source", release_id, config,
-                    CMAKE_FLAGS, clean=True, expected_sha256=worker_hash,
+                    CMAKE_FLAGS, clean=True, expected_sha256=worker_hash, engine_source_sha256=engine_source,
                 )
                 if rebuilt != worker_hash:
                     raise RuntimeError("Rebuilt worker binary differs from the verified release manifest")
